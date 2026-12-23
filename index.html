@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cafe QR Order & Kitchen</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body class="bg-stone-100 text-stone-900 min-h-screen">
+  <div id="app" class="max-w-3xl mx-auto p-4 pb-24"></div>
+
+  <script>
+    const SUPABASE_URL = "https://qzywbjaeaueqfknzyvey.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_r3jDwgqr_dcl7xmxnD_pNQ_3Q5jupjc";
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    const params = new URLSearchParams(location.search);
+    const isKitchen = location.hash === "#/kitchen" || params.get("view") === "kitchen";
+    const tableNo = Math.min(6, Math.max(1, Number(params.get("table") || 1)));
+
+    const SWEETNESS = [
+      "ไม่หวาน 0%",
+      "หวานน้อย 25%",
+      "หวานปานกลาง 50%",
+      "หวานปกติ 100%",
+      "หวานมาก 125%",
+    ];
+
+    let soundEnabled = false;
+    function playBeep() {
+      if (!soundEnabled) return;
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 880;
+      gain.gain.value = 0.15;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.25);
+    }
+
+    // ---------------- หน้าจอครัว ----------------
+    async function renderKitchen() {
+      const app = document.getElementById("app");
+      app.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h1 class="text-2xl font-bold">หน้าจอครัว (KDS)</h1>
+            <p class="text-sm text-stone-600">ออเดอร์ฟรี • โต๊ะ 1–6 • Realtime</p>
+          </div>
+          <div class="flex gap-2">
+            <button id="soundBtn" class="px-3 py-2 rounded-lg bg-amber-600 text-white text-sm font-medium">
+              เปิดเสียงแจ้งเตือน
+            </button>
+            <a href="?" class="px-3 py-2 rounded-lg bg-stone-200 text-sm">หน้าลูกค้า</a>
+          </div>
+        </div>
+        <div id="ordersList" class="grid gap-3"></div>
+      `;
+
+      document.getElementById("soundBtn").onclick = (e) => {
+        soundEnabled = true;
+        playBeep();
+        e.target.textContent = "เปิดเสียงแล้ว ✓";
+        e.target.className = "px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium";
+      };
+
+      async function loadOrders() {
+        const { data, error } = await db
+          .from("orders")
+          .select("*")
+          .neq("status", "done")
+          .order("created_at", { ascending: true });
+
+        const box = document.getElementById("ordersList");
+        if (error) {
+          box.innerHTML = `<div class="p-4 bg-red-100 text-red-800 rounded-xl">${error.message}</div>`;
+          return;
+        }
+        if (!data.length) {
+          box.innerHTML = `<div class="p-8 bg-white rounded-2xl text-center text-stone-500">ยังไม่มีออเดอร์ค้างอยู่</div>`;
+          return;
+        }
+
+        const labelStatus = { pending: "รอทำ", cooking: "กำลังทำ" };
+        const nextStatus = { pending: "cooking", cooking: "done" };
+        const nextLabel = { pending: "เริ่มทำ", cooking: "เสร็จแล้ว" };
+
+        box.innerHTML = data.map(o => `
+          <div class="bg-white rounded-2xl p-4 shadow-sm border border-stone-200">
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-lg font-bold">โต๊ะ ${o.table_no}</span>
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">
+                ${labelStatus[o.status] || o.status}
+              </span>
+            </div>
+            <ul class="space-y-1.5 text-sm mb-3">
+              ${(o.items || []).map(it => `
+                <li class="flex justify-between gap-2 bg-stone-50 p-2 rounded-lg">
+                  <div>
+                    <span class="font-semibold">${it.name}</span>
+                    <span class="text-stone-600">(${it.temp} • ${it.sweetness})</span>
+                    ${it.note ? `<div class="text-xs text-amber-700">โน้ต: ${it.note}</div>` : ""}
+                  </div>
+                  <span class="font-bold">x${it.qty}</span>
+                </li>
+              `).join("")}
+            </ul>
+            <button onclick="setStatus(${o.id}, '${nextStatus[o.status]}')"
+              class="w-full py-2.5 rounded-xl bg-stone-900 text-white font-medium">
+              ${nextLabel[o.status]}
+            </button>
+          </div>
+        `).join("");
+      }
+
+      window.setStatus = async (id, status) => {
+        await db.from("orders").update({ status }).eq("id", id);
+        loadOrders();
+      };
+
+      await loadOrders();
+
+      db.channel("kitchen-orders")
+        .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, (payload) => {
+          if (payload.eventType === "INSERT") playBeep();
+          loadOrders();
+        })
+        .subscribe();
+    }
+
+    // ---------------- หน้าลูกค้า ----------------
+    async function renderCustomer() {
+      const app = document.getElementById("app");
+      const cart = [];
+
+      const { data: menus, error } = await db
+        .from("menus")
+        .select("*")
+        .eq("is_available", true)
+        .order("id", { ascending: true });
+
+      if (error) {
+        app.innerHTML = `<div class="p-4 bg-red-100 text-red-800 rounded-xl">${error.message}</div>`;
+        return;
+      }
+
+      app.innerHTML = `
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h1 class="text-2xl font-bold">โต๊ะ ${tableNo}</h1>
+            <p class="text-sm text-emerald-700 font-medium">เมนูฟรีทั้งหมด • เลือกระดับความหวานได้</p>
+          </div>
+          <a href="?view=kitchen" class="text-xs underline text-stone-500">ไปหน้าครัว</a>
+        </div>
+
+        <div class="space-y-3" id="menuList">
+          ${menus.map((m, idx) => `
+            <div class="bg-white rounded-2xl p-4 shadow-sm border border-stone-200">
+              <div class="flex items-center justify-between mb-2">
+                <h2 class="font-bold text-lg">${m.name}</h2>
+                <span class="text-xs px-2 py-1 rounded-full bg-emerald-50 text-emerald-700">ฟรี</span>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
+                <select id="temp-${idx}" class="border rounded-xl px-3 py-2 text-sm bg-stone-50">
+                  ${(m.temp_options || ["เย็น"]).map(t => `<option value="${t}">${t}</option>`).join("")}
+                </select>
+                <select id="sweet-${idx}" class="border rounded-xl px-3 py-2 text-sm bg-stone-50">
+                  ${(m.sweetness_options || SWEETNESS).map(s => `<option value="${s}">${s}</option>`).join("")}
+                </select>
+              </div>
+              <div class="flex gap-2">
+                <input id="note-${idx}" type="text" placeholder="โน้ตเพิ่มเติม (ถ้ามี)"
+                  class="flex-1 border rounded-xl px-3 py-2 text-sm" />
+                <button onclick="addItem(${idx})"
+                  class="px-4 py-2 rounded-xl bg-stone-900 text-white text-sm font-medium">
+                  + เพิ่ม
+                </button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+
+        <div class="fixed bottom-0 inset-x-0 bg-white border-t border-stone-200 p-3">
+          <div class="max-w-3xl mx-auto flex items-center justify-between gap-3">
+            <div id="cartSummary" class="text-sm font-medium">ยังไม่ได้เลือกเมนู</div>
+            <button id="submitOrder" disabled
+              class="px-5 py-2.5 rounded-xl bg-emerald-600 disabled:bg-stone-300 text-white font-semibold">
+              ส่งออเดอร์เข้าครัว
+            </button>
+          </div>
+        </div>
+      `;
+
+      function refreshCart() {
+        const totalQty = cart.reduce((s, x) => s + x.qty, 0);
+        document.getElementById("cartSummary").textContent =
+          totalQty ? `เลือกแล้ว ${totalQty} แก้ว` : "ยังไม่ได้เลือกเมนู";
+        document.getElementById("submitOrder").disabled = totalQty === 0;
+      }
+
+      window.addItem = (idx) => {
+        const m = menus[idx];
+        const temp = document.getElementById(`temp-${idx}`).value;
+        const sweetness = document.getElementById(`sweet-${idx}`).value;
+        const note = document.getElementById(`note-${idx}`).value.trim();
+
+        const found = cart.find(x => x.name === m.name && x.temp === temp && x.sweetness === sweetness && x.note === note);
+        if (found) found.qty += 1;
+        else cart.push({ name: m.name, temp, sweetness, note, qty: 1 });
+        refreshCart();
+      };
+
+      document.getElementById("submitOrder").onclick = async () => {
+        const btn = document.getElementById("submitOrder");
+        btn.disabled = true;
+        btn.textContent = "กำลังส่ง...";
+        const { error: err } = await db.from("orders").insert({
+          table_no: tableNo,
+          items: cart,
+          status: "pending",
+        });
+        if (err) {
+          alert("ส่งไม่สำเร็จ: " + err.message);
+          btn.disabled = false;
+          btn.textContent = "ส่งออเดอร์";
+          return;
+        }
+        cart.length = 0;
+        refreshCart();
+        btn.textContent = "ส่งออเดอร์";
+        alert(`ส่งออเดอร์โต๊ะ ${tableNo} เรียบร้อยแล้วครับ`);
+      };
+    }
+
+    if (isKitchen) renderKitchen();
+    else renderCustomer();
+  </script>
+</body>
+</html>
